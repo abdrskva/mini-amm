@@ -94,6 +94,11 @@ lets you drain the pool, you just pay an ever worse price: this is the slippage 
 src/MiniAMM.sol                 the contract (NatSpec on every public function)
 test/MiniAMM.t.sol              unit + fuzz tests
 test/MiniAMM.invariant.t.sol    invariant tests (k never decreases)
+test/MiniAMMTWAP.t.sol          oracle tests
+test/UniswapParity.t.sol        parity with the Uniswap V2 formula
+src/extras/MiniAMMTWAP.sol      pool + TWAP oracle (star task)
+script/Deploy.s.sol             Sepolia deployment script
+frontend/index.html             minimal web UI
 test/Mocks.sol                  test tokens, incl. a malicious callback token
 docs/price-impact.svg           diagram
 ```
@@ -111,6 +116,42 @@ The tests cover: hand-computed `getAmountOut` vectors, first / proportional / un
 taken), partial and last-provider withdrawal, swaps in both directions, `minAmountOut`, donations, `sync`/`skim`,
 `getAmountIn`, no-approve reverts, re-entrancy through a callback token, fuzzing of `getAmountOut(x) < reserveOut`, and
 the invariant `reserveA × reserveB` never decreases after random swap sequences.
+
+## Extras
+
+### TWAP oracle (`src/extras/MiniAMMTWAP.sol`)
+
+A copy of the pool with a Uniswap V2-style time-weighted average price oracle. Before every change of reserves the
+contract adds `price × seconds elapsed` to `price0CumulativeLast` / `price1CumulativeLast`. `updateOracle()` closes a
+window of at least `PERIOD` (30 min) and stores `average = (cumulativeNow − cumulativeBefore) / seconds`;
+`consult(token, amount)` converts an amount using that average. Cumulatives may overflow on purpose (only differences are
+used). To fake a TWAP an attacker would have to hold a distorted price for the whole window and lose money to
+arbitrageurs. The graded `src/MiniAMM.sol` is intentionally left without the oracle.
+
+### Parity with Uniswap V2
+
+`test/UniswapParity.t.sol` fuzzes `getAmountOut` against the exact formula of `UniswapV2Library`, and (optionally,
+with `MAINNET_RPC_URL` set) against the real router and the real WETH/USDC pair on Ethereum mainnet.
+
+### Frontend (`frontend/index.html`)
+
+Single-file page (ethers v6 + MetaMask): connect wallet, load a pool, see reserves and price, swap with a slippage limit.
+
+```bash
+cd frontend && python3 -m http.server 8000     # then open http://localhost:8000
+```
+
+### Deploy to Sepolia
+
+```bash
+cp .env.example .env        # fill in PRIVATE_KEY (throw-away wallet!), SEPOLIA_RPC_URL, ETHERSCAN_API_KEY
+source .env
+forge script script/Deploy.s.sol:Deploy --rpc-url "$SEPOLIA_RPC_URL" --broadcast --verify --etherscan-api-key "$ETHERSCAN_API_KEY" -vvvv
+```
+
+Deployed contracts (fill in after deployment):
+
+- MiniAMM: `https://sepolia.etherscan.io/address/<ADDRESS>#code`
 
 ## License
 

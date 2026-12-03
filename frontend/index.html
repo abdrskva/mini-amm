@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniAMM</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.13.2/ethers.umd.min.js"></script>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#16181d; --muted:#667085; --line:#e4e7ec; --accent:#2563eb; --bad:#b42318; --ok:#067647; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1115; --card:#181b22; --text:#eceef2; --muted:#98a2b3; --line:#2a2f3a; --accent:#5b8def; --bad:#f97066; --ok:#47cd89; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin-bottom: 16px; }
+  .card { background: var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 10px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:10px 0 4px; }
+  input, select { width:100%; padding:10px; border-radius:10px; border:1px solid var(--line); background:transparent; color:var(--text); font:inherit; }
+  button { padding:10px 14px; border:0; border-radius:10px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; margin-top:12px; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:4px 0; }
+  .row span:first-child { color:var(--muted); }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size:13px; word-break:break-all; }
+  #status { min-height:22px; margin-top:10px; }
+  .bad { color:var(--bad); } .ok { color:var(--ok); }
+</style>
+</head>
+<body>
+<main>
+  <h1>MiniAMM</h1>
+  <div class="sub">A tiny Uniswap V2-style pool. Runs on Sepolia testnet — no real money.</div>
+
+  <div class="card">
+    <h2>1. Wallet</h2>
+    <button id="connect">Connect MetaMask</button>
+    <div class="row"><span>Account</span><span id="account" class="mono">not connected</span></div>
+    <div class="row"><span>Network</span><span id="network">—</span></div>
+  </div>
+
+  <div class="card">
+    <h2>2. Pool</h2>
+    <label for="poolAddr">MiniAMM contract address</label>
+    <input id="poolAddr" placeholder="0x...">
+    <button id="load" class="secondary">Load pool</button>
+    <div id="poolInfo" hidden>
+      <div class="row"><span>Token A</span><span id="symA">—</span></div>
+      <div class="row"><span>Token B</span><span id="symB">—</span></div>
+      <div class="row"><span>Reserve A</span><span id="resA">—</span></div>
+      <div class="row"><span>Reserve B</span><span id="resB">—</span></div>
+      <div class="row"><span>Price of A</span><span id="price">—</span></div>
+      <div class="row"><span>Your balance A / B</span><span id="bal">—</span></div>
+      <div class="row"><span>Your LP shares</span><span id="lp">—</span></div>
+      <button id="faucet" class="secondary">Get 1000 test A + B</button>
+    </div>
+  </div>
+
+  <div class="card" id="swapCard" hidden>
+    <h2>3. Swap</h2>
+    <label for="dir">Direction</label>
+    <select id="dir"><option value="AB">A → B</option><option value="BA">B → A</option></select>
+    <label for="amountIn">Amount in</label>
+    <input id="amountIn" inputmode="decimal" placeholder="0.0">
+    <label for="slip">Max slippage, %</label>
+    <input id="slip" inputmode="decimal" value="0.5">
+    <div class="row"><span>You receive (estimate)</span><span id="est">—</span></div>
+    <div class="row"><span>Minimum you accept</span><span id="min">—</span></div>
+    <button id="swap">Approve (if needed) and swap</button>
+    <div id="status"></div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const POOL_ABI = [
+  "function tokenA() view returns (address)",
+  "function tokenB() view returns (address)",
+  "function reserveA() view returns (uint256)",
+  "function reserveB() view returns (uint256)",
+  "function balanceOf(address) view returns (uint256)",
+  "function getAmountOut(uint256,uint256,uint256) pure returns (uint256)",
+  "function swap(address,uint256,uint256,address) returns (uint256)"
+];
+const ERC20_ABI = [
+  "function symbol() view returns (string)",
+  "function decimals() view returns (uint8)",
+  "function balanceOf(address) view returns (uint256)",
+  "function allowance(address,address) view returns (uint256)",
+  "function approve(address,uint256) returns (bool)",
+  "function mint(address,uint256)"
+];
+const SEPOLIA = "0xaa36a7";
+const $ = (id) => document.getElementById(id);
+
+let provider, signer, account, pool, tokA, tokB, symA, symB, decA, decB, resA, resB;
+
+function setStatus(msg, cls) { const s = $("status"); s.textContent = msg; s.className = cls || ""; }
+function fmt(v, d) { const s = ethers.formatUnits(v, d); const [i, f = ""] = s.split("."); return f ? i + "." + f.slice(0, 6) : i; }
+
+$("connect").onclick = async () => {
+  if (!window.ethereum) { alert("MetaMask not found. Install it from metamask.io"); return; }
+  try {
+    await window.ethereum.request({ method: "eth_requestAccounts" });
+    try {
+      await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: SEPOLIA }] });
+    } catch (e) { /* user may stay on another network (e.g. local anvil) */ }
+    provider = new ethers.BrowserProvider(window.ethereum);
+    signer = await provider.getSigner();
+    account = await signer.getAddress();
+    const net = await provider.getNetwork();
+    $("account").textContent = account.slice(0, 6) + "…" + account.slice(-4);
+    $("network").textContent = net.name + " (chain " + net.chainId + ")";
+    const saved = localStorage.getItem("poolAddr");
+    if (saved && !$("poolAddr").value) $("poolAddr").value = saved;
+  } catch (e) { alert(e.shortMessage || e.message); }
+};
+
+async function refresh() {
+  [resA, resB] = await Promise.all([pool.reserveA(), pool.reserveB()]);
+  const [bA, bB, lp] = await Promise.all([tokA.balanceOf(account), tokB.balanceOf(account), pool.balanceOf(account)]);
+  $("resA").textContent = fmt(resA, decA) + " " + symA;
+  $("resB").textContent = fmt(resB, decB) + " " + symB;
+  $("price").textContent = resA > 0n
+    ? (Number(ethers.formatUnits(resB, decB)) / Number(ethers.formatUnits(resA, decA))).toFixed(6) + " " + symB
+    : "empty pool";
+  $("bal").textContent = fmt(bA, decA) + " / " + fmt(bB, decB);
+  $("lp").textContent = fmt(lp, 18);
+  updateEstimate();
+}
+
+$("load").onclick = async () => {
+  if (!signer) { alert("Connect the wallet first"); return; }
+  try {
+    const addr = ethers.getAddress($("poolAddr").value.trim());
+    pool = new ethers.Contract(addr, POOL_ABI, signer);
+    const [a, b] = await Promise.all([pool.tokenA(), pool.tokenB()]);
+    tokA = new ethers.Contract(a, ERC20_ABI, signer);
+    tokB = new ethers.Contract(b, ERC20_ABI, signer);
+    [symA, symB, decA, decB] = await Promise.all([tokA.symbol(), tokB.symbol(), tokA.decimals(), tokB.decimals()]);
+    decA = Number(decA); decB = Number(decB);
+    $("symA").textContent = symA; $("symB").textContent = symB;
+    $("poolInfo").hidden = false; $("swapCard").hidden = false;
+    localStorage.setItem("poolAddr", addr);
+    await refresh();
+  } catch (e) { alert("Could not load pool: " + (e.shortMessage || e.message)); }
+};
+
+$("faucet").onclick = async () => {
+  try {
+    // works because the test tokens deployed by script/Deploy.s.sol have an open mint
+    await (await tokA.mint(account, ethers.parseUnits("1000", decA))).wait();
+    await (await tokB.mint(account, ethers.parseUnits("1000", decB))).wait();
+    await refresh();
+  } catch (e) { alert(e.shortMessage || e.message); }
+};
+
+function direction() {
+  const aIn = $("dir").value === "AB";
+  return aIn
+    ? { tokIn: tokA, decIn: decA, decOut: decB, rIn: resA, rOut: resB, symOut: symB }
+    : { tokIn: tokB, decIn: decB, decOut: decA, rIn: resB, rOut: resA, symOut: symA };
+}
+
+async function quote() {
+  const d = direction();
+  const raw = $("amountIn").value.trim();
+  if (!raw || Number(raw) <= 0) return null;
+  const amountIn = ethers.parseUnits(raw, d.decIn);
+  const out = await pool.getAmountOut(amountIn, d.rIn, d.rOut); // same formula as the contract: 997/1000 fee
+  const slip = Math.round(Number($("slip").value || "0") * 100); // percent -> basis points
+  const minOut = (out * BigInt(10000 - slip)) / 10000n;
+  return { d, amountIn, out, minOut };
+}
+
+async function updateEstimate() {
+  if (!pool) return;
+  try {
+    const q = await quote();
+    $("est").textContent = q ? fmt(q.out, q.d.decOut) + " " + q.d.symOut : "—";
+    $("min").textContent = q ? fmt(q.minOut, q.d.decOut) + " " + q.d.symOut : "—";
+  } catch (e) { $("est").textContent = "—"; }
+}
+["amountIn", "slip", "dir"].forEach((id) => $(id).addEventListener("input", updateEstimate));
+
+$("swap").onclick = async () => {
+  const btn = $("swap");
+  btn.disabled = true;
+  try {
+    const q = await quote();
+    if (!q) { setStatus("Enter an amount", "bad"); return; }
+    if (q.out === 0n) { setStatus("Amount too small: output would be 0", "bad"); return; }
+    const poolAddr = await pool.getAddress();
+    const allowance = await q.d.tokIn.allowance(account, poolAddr);
+    if (allowance < q.amountIn) {
+      setStatus("1/2 Confirm the approval in MetaMask…");
+      await (await q.d.tokIn.approve(poolAddr, q.amountIn)).wait();
+    }
+    setStatus("2/2 Confirm the swap in MetaMask…");
+    const tx = await pool.swap(await q.d.tokIn.getAddress(), q.amountIn, q.minOut, account);
+    setStatus("Waiting for confirmation… " + tx.hash.slice(0, 12) + "…");
+    await tx.wait();
+    setStatus("Swap done ✔ " + tx.hash, "ok");
+    await refresh();
+  } catch (e) {
+    setStatus("Failed: " + (e.shortMessage || e.reason || e.message), "bad");
+  } finally { btn.disabled = false; }
+};
+</script>
+</body>
+</html>
